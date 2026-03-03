@@ -6,6 +6,15 @@ import { STACK_LAYERS } from "@/data/stack-layers";
 import { Company, StackLayerId, SubCategoryId } from "@/lib/types";
 import { cn, getLayerTextClass, getLayerBgClass, getScoreColor, getOpportunityColor, generateId } from "@/lib/utils";
 import {
+  createResearchRun,
+  updateAgentStep,
+  completeResearchRun,
+  failResearchRun,
+  insertDiscoveredCompanies,
+  fetchResearchRuns,
+  fetchDiscoveredCompanies,
+} from "@/lib/db";
+import {
   Send,
   Search,
   Loader2,
@@ -126,12 +135,82 @@ export function Exploration() {
   const [isRunning, setIsRunning] = useState(false);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const [loadedHistory, setLoadedHistory] = useState(false);
+
+  // Load previous runs from Supabase on mount
+  useEffect(() => {
+    if (loadedHistory) return;
+    setLoadedHistory(true);
+    fetchResearchRuns().then(async (dbRuns) => {
+      const loadedRuns: PipelineRun[] = [];
+      for (const dbRun of dbRuns) {
+        const steps: AgentStepState[] = INITIAL_STEPS.map((s) => {
+          const dbStep = (dbRun.agent_steps as Array<Record<string, unknown>>)?.find(
+            (ds) => ds.step_type === s.id
+          );
+          return {
+            ...s,
+            status: (dbStep?.status as AgentStepState["status"]) || "pending",
+            result: dbStep?.result as unknown,
+            error: dbStep?.error as string | undefined,
+            duration: dbStep?.duration_ms as number | undefined,
+          };
+        });
+
+        let finalCompanies: ProcessedCompany[] | undefined;
+        if (dbRun.status === "completed") {
+          const discovered = await fetchDiscoveredCompanies(dbRun.id);
+          if (discovered.length > 0) {
+            finalCompanies = discovered.map((dc) => ({
+              name: dc.name,
+              website: dc.website || undefined,
+              description: dc.description,
+              layerId: (dc.layer_id || "ai-cloud") as StackLayerId,
+              subCategoryId: (dc.sub_category_id || "ai-code-generation") as SubCategoryId,
+              vercelProductConnection: dc.vercel_product_connection || "",
+              fundingStage: dc.funding_stage || "Seed",
+              fundingAmount: dc.funding_amount || "",
+              teamSize: dc.team_size || "",
+              founded: dc.founded || undefined,
+              headquarters: dc.headquarters || undefined,
+              investors: dc.investors || [],
+              aiCloudRelevance: dc.ai_cloud_relevance || "",
+              mnaRationale: dc.mna_rationale || "",
+              relevanceScore: dc.relevance_score,
+              priority: (dc.priority || "medium") as "high" | "medium" | "low",
+              opportunityType: (dc.opportunity_type || "monitor") as "acquisition" | "partnership" | "investment" | "monitor",
+              actionRecommendation: dc.action_recommendation || "",
+              timeHorizon: dc.time_horizon || "long-term",
+              rank: dc.rank || 0,
+              tags: dc.tags || [],
+              momentumSignals: (dc.momentum_signals as Array<{ type: string; title: string; date: string; summary: string }>) || [],
+            }));
+          }
+        }
+
+        loadedRuns.push({
+          id: dbRun.id,
+          query: dbRun.query,
+          timestamp: dbRun.created_at,
+          steps,
+          finalCompanies,
+        });
+      }
+      if (loadedRuns.length > 0) {
+        setRuns(loadedRuns);
+      }
+    });
+  }, [loadedHistory]);
 
   const runPipeline = async (researchQuery: string) => {
     if (!researchQuery.trim() || isRunning) return;
 
     setIsRunning(true);
-    const runId = generateId();
+
+    // Create run in Supabase
+    const dbRunId = await createResearchRun(researchQuery.trim());
+    const runId = dbRunId || generateId();
+
     const newRun: PipelineRun = {
       id: runId,
       query: researchQuery.trim(),
@@ -160,6 +239,8 @@ export function Exploration() {
             : r
         )
       );
+      // Persist running status to Supabase
+      if (dbRunId) updateAgentStep(runId, stepId, { status: "running" });
 
       const startTime = Date.now();
 
@@ -192,6 +273,10 @@ export function Exploration() {
                 : r
             )
           );
+          if (dbRunId) {
+            updateAgentStep(runId, stepId, { status: "error", error: data.error, duration_ms: duration });
+            failResearchRun(runId);
+          }
           break;
         }
 
@@ -211,8 +296,17 @@ export function Exploration() {
               : r
           )
         );
+        // Persist completed step to Supabase
+        if (dbRunId) {
+          updateAgentStep(runId, stepId, {
+            status: "completed",
+            result: data.result as Record<string, unknown>,
+            duration_ms: duration,
+          });
+        }
       } catch (err) {
         const duration = Date.now() - startTime;
+        const errorMsg = "Network error. Check your connection and API key.";
         setRuns((prev) =>
           prev.map((r) =>
             r.id === runId
@@ -223,7 +317,7 @@ export function Exploration() {
                       ? {
                           ...s,
                           status: "error" as const,
-                          error: "Network error. Check your connection and API key.",
+                          error: errorMsg,
                           duration,
                         }
                       : s
@@ -232,6 +326,10 @@ export function Exploration() {
               : r
           )
         );
+        if (dbRunId) {
+          updateAgentStep(runId, stepId, { status: "error", error: errorMsg, duration_ms: duration });
+          failResearchRun(runId);
+        }
         break;
       }
     }
@@ -290,6 +388,42 @@ export function Exploration() {
       });
 
       finalCompanies.sort((a, b) => a.rank - b.rank);
+
+      // Persist discovered companies to Supabase
+      if (dbRunId && finalCompanies.length > 0) {
+        insertDiscoveredCompanies(
+          runId,
+          finalCompanies.map((fc) => ({
+            name: fc.name,
+            website: fc.website,
+            description: fc.description,
+            layerId: fc.layerId,
+            subCategoryId: fc.subCategoryId,
+            vercelProductConnection: fc.vercelProductConnection,
+            fundingStage: fc.fundingStage,
+            fundingAmount: fc.fundingAmount,
+            teamSize: fc.teamSize,
+            founded: fc.founded,
+            headquarters: fc.headquarters,
+            investors: fc.investors,
+            aiCloudRelevance: fc.aiCloudRelevance,
+            mnaRationale: fc.mnaRationale,
+            relevanceScore: fc.relevanceScore,
+            priority: fc.priority,
+            opportunityType: fc.opportunityType,
+            actionRecommendation: fc.actionRecommendation,
+            timeHorizon: fc.timeHorizon,
+            rank: fc.rank,
+            tags: fc.tags,
+            momentumSignals: fc.momentumSignals,
+          }))
+        );
+
+        // Get executive summary from prioritization result
+        const priorityStep = prev.find((r) => r.id === runId)?.steps.find((s) => s.id === "prioritize");
+        const summary = (priorityStep?.result as { executiveSummary?: string })?.executiveSummary;
+        completeResearchRun(runId, summary);
+      }
 
       return prev.map((r) =>
         r.id === runId ? { ...r, finalCompanies } : r

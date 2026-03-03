@@ -1,136 +1,96 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
-import { Company, NewsletterConfig, StackLayerId, Priority, OpportunityType, SubCategoryId } from "./types";
-import { SEED_COMPANIES } from "@/data/companies";
+import { Company, StackLayerId, Priority, OpportunityType, SubCategoryId } from "./types";
+import {
+  fetchAllCompanies,
+  insertCompany as dbInsertCompany,
+  deleteCompany as dbDeleteCompany,
+  moveCompany as dbMoveCompany,
+} from "./db";
 
 interface AppStore {
   // Data
   companies: Company[];
-  newsletterConfig: NewsletterConfig;
-
-  // Filters
-  searchQuery: string;
-  selectedLayer: StackLayerId | null;
-  selectedPriority: Priority | null;
-  selectedOpportunityType: OpportunityType | null;
+  loading: boolean;
+  initialized: boolean;
 
   // Actions
-  setSearchQuery: (query: string) => void;
-  setSelectedLayer: (layer: StackLayerId | null) => void;
-  setSelectedPriority: (priority: Priority | null) => void;
-  setSelectedOpportunityType: (type: OpportunityType | null) => void;
+  loadCompanies: () => Promise<void>;
+  addCompany: (company: Company) => Promise<void>;
+  removeCompany: (id: string) => Promise<void>;
+  moveCompany: (companyId: string, newLayerId: StackLayerId, newSubCategoryId: SubCategoryId) => Promise<void>;
+  setCompanies: (companies: Company[]) => void;
 
-  addCompany: (company: Company) => void;
-  updateCompany: (id: string, updates: Partial<Company>) => void;
-  removeCompany: (id: string) => void;
-  moveCompany: (companyId: string, newLayerId: StackLayerId, newSubCategoryId: SubCategoryId) => void;
-
-  updateNewsletterConfig: (config: Partial<NewsletterConfig>) => void;
-
-  // Computed helpers
+  // Computed helpers (sync, from in-memory cache)
   getCompanyById: (id: string) => Company | undefined;
   getCompaniesByLayer: (layerId: StackLayerId) => Company[];
   getCompaniesBySubCategory: (subCategoryId: SubCategoryId) => Company[];
-  getFilteredCompanies: () => Company[];
-  getTopTargets: () => Company[];
 }
 
-export const useAppStore = create<AppStore>()(
-  persist(
-    (set, get) => ({
-      // Initial data
-      companies: SEED_COMPANIES,
-      newsletterConfig: {
-        email: "",
-        frequency: "weekly",
-        layerFilters: ["oss-frameworks", "platform-infra", "ai-cloud", "security-enterprise"],
-        priorityFilter: ["high", "medium"],
-        enabled: false,
-      },
+export const useAppStore = create<AppStore>()((set, get) => ({
+  companies: [],
+  loading: false,
+  initialized: false,
 
-      // Filters
-      searchQuery: "",
-      selectedLayer: null,
-      selectedPriority: null,
-      selectedOpportunityType: null,
-
-      // Filter actions
-      setSearchQuery: (query) => set({ searchQuery: query }),
-      setSelectedLayer: (layer) => set({ selectedLayer: layer }),
-      setSelectedPriority: (priority) => set({ selectedPriority: priority }),
-      setSelectedOpportunityType: (type) => set({ selectedOpportunityType: type }),
-
-      // Company actions
-      addCompany: (company) =>
-        set((state) => ({ companies: [...state.companies, company] })),
-
-      updateCompany: (id, updates) =>
-        set((state) => ({
-          companies: state.companies.map((c) =>
-            c.id === id ? { ...c, ...updates } : c
-          ),
-        })),
-
-      removeCompany: (id) =>
-        set((state) => ({
-          companies: state.companies.filter((c) => c.id !== id),
-        })),
-
-      moveCompany: (companyId, newLayerId, newSubCategoryId) =>
-        set((state) => ({
-          companies: state.companies.map((c) =>
-            c.id === companyId
-              ? { ...c, layerId: newLayerId, subCategoryId: newSubCategoryId }
-              : c
-          ),
-        })),
-
-      // Newsletter
-      updateNewsletterConfig: (config) =>
-        set((state) => ({
-          newsletterConfig: { ...state.newsletterConfig, ...config },
-        })),
-
-      // Computed helpers
-      getCompanyById: (id) => get().companies.find((c) => c.id === id),
-
-      getCompaniesByLayer: (layerId) =>
-        get().companies.filter((c) => c.layerId === layerId),
-
-      getCompaniesBySubCategory: (subCategoryId) =>
-        get().companies.filter((c) => c.subCategoryId === subCategoryId),
-
-      getFilteredCompanies: () => {
-        const { companies, searchQuery, selectedLayer, selectedPriority, selectedOpportunityType } = get();
-        return companies.filter((c) => {
-          if (searchQuery) {
-            const q = searchQuery.toLowerCase();
-            const matchesSearch =
-              c.name.toLowerCase().includes(q) ||
-              c.description.toLowerCase().includes(q) ||
-              c.tags.some((t) => t.toLowerCase().includes(q));
-            if (!matchesSearch) return false;
-          }
-          if (selectedLayer && c.layerId !== selectedLayer) return false;
-          if (selectedPriority && c.priority !== selectedPriority) return false;
-          if (selectedOpportunityType && c.opportunityType !== selectedOpportunityType) return false;
-          return true;
-        });
-      },
-
-      getTopTargets: () => {
-        return get()
-          .companies
-          .filter((c) => c.opportunityType === "acquisition" && c.priority === "high")
-          .sort((a, b) => b.relevanceScore - a.relevanceScore);
-      },
-    }),
-    {
-      name: "ai-stack-intel-store",
-      partialize: (state) => ({
-        companies: state.companies,
-        newsletterConfig: state.newsletterConfig,
-      }),
+  loadCompanies: async () => {
+    if (get().loading) return;
+    set({ loading: true });
+    try {
+      const companies = await fetchAllCompanies();
+      set({ companies, loading: false, initialized: true });
+    } catch (error) {
+      console.error("Failed to load companies:", error);
+      set({ loading: false, initialized: true });
     }
-  )
-);
+  },
+
+  addCompany: async (company) => {
+    // Optimistic update
+    set((state) => ({ companies: [...state.companies, company] }));
+    const id = await dbInsertCompany(company);
+    if (!id) {
+      // Rollback on failure
+      set((state) => ({
+        companies: state.companies.filter((c) => c.id !== company.id),
+      }));
+    }
+  },
+
+  removeCompany: async (id) => {
+    const prev = get().companies;
+    // Optimistic update
+    set((state) => ({
+      companies: state.companies.filter((c) => c.id !== id),
+    }));
+    const success = await dbDeleteCompany(id);
+    if (!success) {
+      set({ companies: prev });
+    }
+  },
+
+  moveCompany: async (companyId, newLayerId, newSubCategoryId) => {
+    const prev = get().companies;
+    // Optimistic update
+    set((state) => ({
+      companies: state.companies.map((c) =>
+        c.id === companyId
+          ? { ...c, layerId: newLayerId, subCategoryId: newSubCategoryId }
+          : c
+      ),
+    }));
+    const success = await dbMoveCompany(companyId, newLayerId, newSubCategoryId);
+    if (!success) {
+      set({ companies: prev });
+    }
+  },
+
+  setCompanies: (companies) => set({ companies }),
+
+  // Computed helpers
+  getCompanyById: (id) => get().companies.find((c) => c.id === id),
+
+  getCompaniesByLayer: (layerId) =>
+    get().companies.filter((c) => c.layerId === layerId),
+
+  getCompaniesBySubCategory: (subCategoryId) =>
+    get().companies.filter((c) => c.subCategoryId === subCategoryId),
+}));

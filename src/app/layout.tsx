@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import { Navigation } from "@/components/navigation";
+import { DataProvider } from "@/components/data-provider";
 
 export const metadata: Metadata = {
   title: "AI Stack Intel — Vercel AI Cloud Market Intelligence",
@@ -15,10 +16,12 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="antialiased">
-        <div className="min-h-screen flex flex-col">
-          <Navigation />
-          <main className="flex-1">{children}</main>
-        </div>
+        <DataProvider>
+          <div className="min-h-screen flex flex-col">
+            <Navigation />
+            <main className="flex-1">{children}</main>
+          </div>
+        </DataProvider>
       </body>
     </html>
   );

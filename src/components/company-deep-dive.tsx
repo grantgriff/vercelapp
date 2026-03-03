@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Company } from "@/lib/types";
 import { STACK_LAYERS } from "@/data/stack-layers";
+import { insertRefreshLog, fetchLatestRefreshLog } from "@/lib/db";
 import {
   cn,
   getPriorityColor,
@@ -47,6 +48,21 @@ export function CompanyDeepDive({ company, onClose }: CompanyDeepDiveProps) {
     (sc) => sc.id === company.subCategoryId
   );
 
+  // Load cached refresh data from Supabase on mount / company change
+  useEffect(() => {
+    setRefreshData(null);
+    setRefreshError(null);
+    fetchLatestRefreshLog(company.id).then((log) => {
+      if (log) {
+        setRefreshData({
+          latestNews: (log.latest_news || []) as Array<{ title: string; source: string; date: string; summary: string }>,
+          updatedSignals: (log.updated_signals || []) as Array<{ type: string; title: string; date: string; summary: string }>,
+          competitiveMoves: log.competitive_moves ?? undefined,
+        });
+      }
+    });
+  }, [company.id]);
+
   const handleRefresh = async () => {
     setRefreshing(true);
     setRefreshError(null);
@@ -64,6 +80,8 @@ export function CompanyDeepDive({ company, onClose }: CompanyDeepDiveProps) {
         setRefreshError(data.error);
       } else {
         setRefreshData(data.result);
+        // Persist refresh result to Supabase
+        insertRefreshLog(company.id, data.result);
       }
     } catch (err) {
       setRefreshError("Failed to refresh. Check your API key.");
